@@ -1,11 +1,13 @@
-// ViewModel utama yang mengelola state, validasi, perhitungan patungan, dan riwayat.
+// ViewModel utama yang mengelola state, validasi, perhitungan patungan, QRIS, dan riwayat.
 
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import '../models/bill_history_model.dart';
 import '../models/bill_item_model.dart';
 import '../models/participant_model.dart';
+import '../models/payment_info_model.dart';
 import '../services/hive_service.dart';
+import '../services/qris_image_service.dart';
 
 /// Memformat angka menjadi format Rupiah Indonesia tanpa desimal (contoh: Rp 25.000).
 String formatRupiah(num value) {
@@ -58,6 +60,7 @@ class BillResult {
 /// ViewModel untuk mengatur seluruh logika bisnis aplikasi Split Bill Nongkrong.
 class SplitBillViewModel extends ChangeNotifier {
   final HiveService _hiveService;
+  final QrisImageService _qrisImageService;
 
   final List<Participant> _participants = [];
   final List<BillItem> _items = [];
@@ -65,10 +68,15 @@ class SplitBillViewModel extends ChangeNotifier {
   double _taxPercent = 11;
   int _discountAmount = 0;
   List<BillHistory> _history = [];
+  PaymentInfo _paymentInfo = const PaymentInfo();
   String? _errorMessage;
 
-  SplitBillViewModel(this._hiveService) {
+  SplitBillViewModel(
+    this._hiveService, {
+    QrisImageService? qrisImageService,
+  }) : _qrisImageService = qrisImageService ?? QrisImageService() {
     loadHistory();
+    loadPaymentInfo();
   }
 
   List<Participant> get participants => List.unmodifiable(_participants);
@@ -77,7 +85,12 @@ class SplitBillViewModel extends ChangeNotifier {
   double get taxPercent => _taxPercent;
   int get discountAmount => _discountAmount;
   List<BillHistory> get history => List.unmodifiable(_history);
+  PaymentInfo get paymentInfo => _paymentInfo;
   String? get errorMessage => _errorMessage;
+
+  /// Total seluruh piutang yang belum dibayar dari semua sesi riwayat.
+  int get totalUnpaidAllHistory =>
+      _history.fold<int>(0, (sum, item) => sum + item.unpaidTotal);
 
   /// Menentukan apakah tombol Hitung Tagihan siap digunakan.
   bool get canCalculate => validateBeforeCalculate() == null;
@@ -298,8 +311,7 @@ class SplitBillViewModel extends ChangeNotifier {
     }
 
     // Langkah F: Jumlahkan kembali nilai per orang yang sudah dibulatkan agar
-    // Grand Total di layar selalu konsisten dengan penjumlahan rincian tiap orang
-    // (selisih Rp 1 dari perhitungan eksak dapat terjadi dan disengaja).
+    // Grand Total di layar selalu konsisten dengan penjumlahan rincian tiap orang.
     final subtotalAll = personBills.fold<int>(0, (sum, p) => sum + p.subtotal);
     final serviceAll = personBills.fold<int>(0, (sum, p) => sum + p.service);
     final taxAll = personBills.fold<int>(0, (sum, p) => sum + p.tax);
@@ -341,16 +353,131 @@ class SplitBillViewModel extends ChangeNotifier {
     }
 
     buffer.writeln('----------------');
-    buffer.write('*Grand Total: ${formatRupiah(result.grandTotal)}*');
+    buffer.writeln('*Grand Total: ${formatRupiah(result.grandTotal)}*');
 
-    return buffer.toString();
+    _appendPaymentFooter(buffer, _paymentInfo);
+    return buffer.toString().trimRight();
+  }
+
+  /// Menyusun teks pengingat khusus peserta yang belum melunasi tagihan di riwayat.
+  String buildUnpaidReminderText(BillHistory item) {
+    final unpaidPersons = item.persons.where((p) => !p.isPaid).toList();
+    final buffer = StringBuffer();
+
+    buffer.writeln('🔔 *Pengingat Patungan - ${item.title}*');
+    buffer.writeln('📅 ${formatDateTime(item.createdAt)}');
+    buffer.writeln();
+
+    if (unpaidPersons.isEmpty) {
+      buffer.writeln('✅ Semua peserta sudah lunas. Terima kasih!');
+      return buffer.toString().trimRight();
+    }
+
+    buffer.writeln('Belum bayar:');
+    for (final person in unpaidPersons) {
+      buffer.writeln('• *${person.name}*: ${formatRupiah(person.total)}');
+    }
+    buffer.writeln();
+    buffer.writeln('*Sisa Belum Terkumpul: ${formatRupiah(item.unpaidTotal)}*');
+
+    _appendPaymentFooter(buffer, item.paymentInfo);
+    return buffer.toString().trimRight();
+  }
+
+  void _appendPaymentFooter(StringBuffer buffer, PaymentInfo info) {
+    if (info.isEmpty) return;
+
+    buffer.writeln();
+    final payerTitle = info.payerName.trim().isNotEmpty
+        ? '💳 *Pembayaran ke ${info.payerName.trim()}*'
+        : '💳 *Info Pembayaran*';
+    buffer.writeln(payerTitle);
+
+    if (info.accountInfo.trim().isNotEmpty) {
+      buffer.writeln(info.accountInfo.trim());
+    }
+    if (info.hasQris) {
+      buffer.writeln('📲 _QRIS Statis tersedia (bisa scan langsung)_');
+    }
   }
 
   String _formatPercent(double value) {
     return value % 1 == 0 ? value.toInt().toString() : value.toString();
   }
 
-  /// Menyimpan sesi patungan ke Hive lalu memuat ulang daftar riwayat.
+  /// Memuat profil pembayaran default (info rekening & QRIS) dari Hive.
+  void loadPaymentInfo() {
+    _paymentInfo = _hiveService.getPaymentInfo();
+    notifyListeners();
+  }
+
+  /// Memilih file gambar QRIS statis dan mengembalikannya sebagai Base64 (tanpa langsung mutasi state).
+  Future<String?> pickQrisBase64Only() async {
+    try {
+      final base64Image = await _qrisImageService.pickQrisAsBase64();
+      _errorMessage = null;
+      return base64Image;
+    } catch (e) {
+      _errorMessage = 'Gagal memuat gambar QRIS: $e';
+      return null;
+    }
+  }
+
+  /// Menyimpan seluruh objek PaymentInfo (nama, rekening, dan gambar QRIS) sekaligus ke Hive.
+  Future<bool> saveFullPaymentInfo(PaymentInfo info) async {
+    try {
+      final cleaned = PaymentInfo(
+        payerName: info.payerName.trim(),
+        accountInfo: info.accountInfo.trim(),
+        qrisBase64: info.hasQris ? info.qrisBase64 : null,
+      );
+      await _hiveService.savePaymentInfo(cleaned);
+      _paymentInfo = cleaned;
+      _errorMessage = null;
+      notifyListeners();
+      return true;
+    } catch (e) {
+      _errorMessage = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Menyimpan nama penagih dan nomor rekening/e-wallet ke pengaturan Hive.
+  Future<bool> savePaymentDetails({
+    required String payerName,
+    required String accountInfo,
+  }) async {
+    return saveFullPaymentInfo(
+      _paymentInfo.copyWith(
+        payerName: payerName.trim(),
+        accountInfo: accountInfo.trim(),
+      ),
+    );
+  }
+
+  /// Memilih file gambar QRIS statis, mengubahnya ke Base64, dan menyimpan ke Hive.
+  Future<bool> pickAndSaveQrisImage() async {
+    final base64Image = await pickQrisBase64Only();
+    if (base64Image == null) return false;
+    return saveFullPaymentInfo(_paymentInfo.copyWith(qrisBase64: base64Image));
+  }
+
+  /// Menghapus gambar QRIS statis yang tersimpan di profil pembayaran.
+  Future<void> removeQrisImage() async {
+    try {
+      final updated = _paymentInfo.copyWith(clearQris: true);
+      await _hiveService.savePaymentInfo(updated);
+      _paymentInfo = updated;
+      _errorMessage = null;
+      notifyListeners();
+    } catch (e) {
+      _errorMessage = e.toString();
+      notifyListeners();
+    }
+  }
+
+  /// Menyimpan sesi patungan beserta info pembayaran/QRIS aktif ke Hive.
   Future<bool> saveCurrentSession(String title, BillResult result) async {
     try {
       final cleanTitle = title.trim().isEmpty ? 'Nongkrong' : title.trim();
@@ -360,8 +487,62 @@ class SplitBillViewModel extends ChangeNotifier {
         createdAt: DateTime.now(),
         grandTotal: result.grandTotal,
         persons: result.persons,
+        paymentInfo: _paymentInfo,
       );
       await _hiveService.saveHistory(historyItem);
+      loadHistory();
+      return true;
+    } catch (e) {
+      _errorMessage = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Mengubah status Lunas / Belum Bayar satu peserta di riwayat (Operasi UPDATE Hive).
+  Future<bool> togglePersonPaidStatus(String historyId, int personIndex) async {
+    try {
+      final index = _history.indexWhere((h) => h.id == historyId);
+      if (index == -1) return false;
+
+      final currentHistory = _history[index];
+      if (personIndex < 0 || personIndex >= currentHistory.persons.length) {
+        return false;
+      }
+
+      final updatedPersons = List<PersonBill>.from(currentHistory.persons);
+      final targetPerson = updatedPersons[personIndex];
+      updatedPersons[personIndex] = targetPerson.copyWith(
+        isPaid: !targetPerson.isPaid,
+      );
+
+      final updatedHistory = currentHistory.copyWith(persons: updatedPersons);
+      await _hiveService.updateHistory(updatedHistory);
+      loadHistory();
+      return true;
+    } catch (e) {
+      _errorMessage = e.toString();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Menandai seluruh peserta pada satu riwayat menjadi Lunas atau Belum Bayar sekaligus.
+  Future<bool> markAllPersonsPaid(
+    String historyId, {
+    required bool isPaid,
+  }) async {
+    try {
+      final index = _history.indexWhere((h) => h.id == historyId);
+      if (index == -1) return false;
+
+      final currentHistory = _history[index];
+      final updatedPersons = currentHistory.persons
+          .map((person) => person.copyWith(isPaid: isPaid))
+          .toList();
+
+      final updatedHistory = currentHistory.copyWith(persons: updatedPersons);
+      await _hiveService.updateHistory(updatedHistory);
       loadHistory();
       return true;
     } catch (e) {

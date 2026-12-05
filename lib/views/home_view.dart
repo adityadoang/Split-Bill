@@ -1,4 +1,4 @@
-// Halaman utama untuk input peserta, daftar menu, dan biaya tambahan patungan.
+// Halaman utama untuk input peserta, daftar menu, biaya tambahan, dan info QRIS penagih.
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../viewmodels/split_bill_viewmodel.dart';
 import '../widgets/menu_item_card.dart';
 import '../widgets/participant_chip.dart';
+import '../widgets/qris_dialogs.dart';
 
 /// Halaman beranda tempat pengguna memasukkan seluruh data tagihan sebelum dihitung.
 class HomeView extends StatefulWidget {
@@ -90,12 +91,21 @@ class _HomeViewState extends State<HomeView> {
   @override
   Widget build(BuildContext context) {
     final viewModel = context.watch<SplitBillViewModel>();
+    final payment = viewModel.paymentInfo;
     final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Split Bill Nongkrong'),
         actions: [
+          IconButton(
+            icon: Icon(
+              payment.hasQris ? Icons.qr_code_scanner : Icons.qr_code_2,
+              color: payment.hasQris ? theme.colorScheme.primary : null,
+            ),
+            tooltip: 'Atur QRIS & Rekening Penagih',
+            onPressed: () => showPaymentSetupDialog(context),
+          ),
           IconButton(
             icon: const Icon(Icons.history),
             tooltip: 'Riwayat Patungan',
@@ -336,9 +346,41 @@ class _HomeViewState extends State<HomeView> {
                 ),
               ),
             ),
+            const SizedBox(height: 16),
+
+            // 5. Kartu Info Penagih & QRIS Statis
+            Card(
+              child: ListTile(
+                leading: Icon(
+                  Icons.qr_code_scanner,
+                  color: payment.isEmpty
+                      ? theme.colorScheme.onSurfaceVariant
+                      : theme.colorScheme.primary,
+                ),
+                title: Text(
+                  payment.payerName.trim().isNotEmpty
+                      ? 'Penagih: ${payment.payerName.trim()}'
+                      : 'QRIS & Info Pembayaran Penagih',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  payment.isEmpty
+                      ? 'Opsional: tambahkan QRIS statis atau nomor rekening yang menalangi'
+                      : [
+                          if (payment.accountInfo.trim().isNotEmpty)
+                            payment.accountInfo.trim(),
+                          if (payment.hasQris) 'QRIS Statis aktif',
+                        ].join(' • '),
+                ),
+                trailing: TextButton(
+                  onPressed: () => showPaymentSetupDialog(context),
+                  child: Text(payment.isEmpty ? 'Atur' : 'Ubah'),
+                ),
+              ),
+            ),
             const SizedBox(height: 20),
 
-            // 5. Tombol Hitung Tagihan
+            // 6. Tombol Hitung Tagihan
             SizedBox(
               width: double.infinity,
               height: 48,

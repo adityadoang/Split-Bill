@@ -1,11 +1,12 @@
-// Halaman hasil perhitungan tagihan per orang, salin ringkasan, dan simpan riwayat.
+// Halaman hasil perhitungan tagihan per orang, tampilkan QRIS, salin ringkasan, dan simpan riwayat.
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../viewmodels/split_bill_viewmodel.dart';
+import '../widgets/qris_dialogs.dart';
 
-/// Menampilkan ringkasan total tagihan, rincian tiap peserta, serta aksi salin/simpan.
+/// Menampilkan ringkasan total tagihan, rincian tiap peserta, QRIS, serta aksi salin/simpan.
 class ResultView extends StatelessWidget {
   const ResultView({super.key});
 
@@ -15,45 +16,17 @@ class ResultView extends StatelessWidget {
     BillResult result,
   ) async {
     final defaultTitle = 'Nongkrong ${formatDateTime(DateTime.now())}';
-    final titleController = TextEditingController(text: defaultTitle);
-
-    final confirmed = await showDialog<bool>(
+    final enteredTitle = await showDialog<String>(
       context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          title: const Text('Simpan ke Riwayat'),
-          content: TextField(
-            controller: titleController,
-            decoration: const InputDecoration(
-              labelText: 'Judul sesi',
-              border: OutlineInputBorder(),
-            ),
-            autofocus: true,
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Batal'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Simpan'),
-            ),
-          ],
-        );
-      },
+      builder: (_) => _SaveSessionDialog(initialTitle: defaultTitle),
     );
 
-    if (confirmed != true || !context.mounted) {
-      titleController.dispose();
-      return;
-    }
+    if (enteredTitle == null || !context.mounted) return;
 
     final saved = await viewModel.saveCurrentSession(
-      titleController.text,
+      enteredTitle,
       result,
     );
-    titleController.dispose();
 
     if (!context.mounted) return;
     if (saved) {
@@ -100,13 +73,21 @@ class ResultView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final viewModel = context.read<SplitBillViewModel>();
+    final viewModel = context.watch<SplitBillViewModel>();
     final result = viewModel.calculate();
+    final payment = viewModel.paymentInfo;
     final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Hasil Tagihan'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.qr_code_2),
+            tooltip: payment.isEmpty ? 'Atur QRIS Penagih' : 'Lihat / Ubah QRIS',
+            onPressed: () => showPaymentSetupDialog(context),
+          ),
+        ],
       ),
       body: !result.isValid
           ? const Center(
@@ -124,11 +105,34 @@ class ResultView extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            'Ringkasan Tagihan',
-                            style: theme.textTheme.titleMedium?.copyWith(
-                              fontWeight: FontWeight.bold,
-                            ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                'Ringkasan Tagihan',
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              if (!payment.isEmpty)
+                                FilledButton.tonalIcon(
+                                  onPressed: () => showQrisPreviewDialog(
+                                    context,
+                                    payment,
+                                    subtitle:
+                                        'Grand Total: ${formatRupiah(result.grandTotal)}',
+                                  ),
+                                  icon: const Icon(Icons.qr_code, size: 18),
+                                  label: const Text('Tampilkan QRIS'),
+                                )
+                              else
+                                TextButton.icon(
+                                  onPressed: () =>
+                                      showPaymentSetupDialog(context),
+                                  icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
+                                  label: const Text('Tambah QRIS'),
+                                ),
+                            ],
                           ),
                           const SizedBox(height: 8),
                           _buildSummaryRow(
@@ -248,6 +252,57 @@ class ResultView extends StatelessWidget {
                 ],
               ),
             ),
+    );
+  }
+}
+
+class _SaveSessionDialog extends StatefulWidget {
+  final String initialTitle;
+
+  const _SaveSessionDialog({required this.initialTitle});
+
+  @override
+  State<_SaveSessionDialog> createState() => _SaveSessionDialogState();
+}
+
+class _SaveSessionDialogState extends State<_SaveSessionDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialTitle);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Simpan ke Riwayat'),
+      content: TextField(
+        controller: _controller,
+        decoration: const InputDecoration(
+          labelText: 'Judul sesi',
+          border: OutlineInputBorder(),
+        ),
+        autofocus: true,
+        onSubmitted: (val) => Navigator.pop(context, val),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Batal'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: const Text('Simpan'),
+        ),
+      ],
     );
   }
 }

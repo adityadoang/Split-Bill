@@ -1,14 +1,16 @@
-// Unit test untuk memverifikasi logika perhitungan, validasi, dan format SplitBillViewModel.
+// Unit test untuk memverifikasi logika perhitungan, validasi, CRUD status lunas, dan QRIS.
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'package:splitbill/models/bill_history_model.dart';
+import 'package:splitbill/models/payment_info_model.dart';
 import 'package:splitbill/services/hive_service.dart';
 import 'package:splitbill/viewmodels/split_bill_viewmodel.dart';
 
 /// Fake HiveService di memori agar unit test berjalan tanpa akses disk.
 class InMemoryHiveService extends HiveService {
   final Map<String, BillHistory> _storage = {};
+  PaymentInfo _paymentInfo = const PaymentInfo();
 
   @override
   Future<void> saveHistory(BillHistory history) async {
@@ -23,8 +25,24 @@ class InMemoryHiveService extends HiveService {
   }
 
   @override
+  Future<void> updateHistory(BillHistory history) async {
+    if (!_storage.containsKey(history.id)) {
+      throw Exception('Data riwayat tidak ditemukan.');
+    }
+    _storage[history.id] = history;
+  }
+
+  @override
   Future<void> deleteHistory(String id) async {
     _storage.remove(id);
+  }
+
+  @override
+  PaymentInfo getPaymentInfo() => _paymentInfo;
+
+  @override
+  Future<void> savePaymentInfo(PaymentInfo info) async {
+    _paymentInfo = info;
   }
 }
 
@@ -141,6 +159,52 @@ void main() {
     test('formatRupiah menghasilkan format tanpa desimal', () {
       expect(formatRupiah(25000), 'Rp 25.000');
       expect(formatRupiah(0), 'Rp 0');
+    });
+
+    test('CRUD Update: toggle status lunas dan pengingat belum bayar berjalan benar', () async {
+      await viewModel.savePaymentDetails(
+        payerName: 'Andi',
+        accountInfo: 'BCA 1234567890',
+      );
+
+      viewModel.addParticipant('Andi');
+      viewModel.addParticipant('Budi');
+      viewModel.addItem('Pizza', 60000);
+
+      final pizzaId = viewModel.items[0].id;
+      viewModel.toggleParticipantOnItem(pizzaId, viewModel.participants[0].id);
+      viewModel.toggleParticipantOnItem(pizzaId, viewModel.participants[1].id);
+      viewModel.setServiceChargePercent(0);
+      viewModel.setTaxPercent(0);
+
+      final result = viewModel.calculate();
+      await viewModel.saveCurrentSession('Makan Malam', result);
+
+      expect(viewModel.history.length, 1);
+      var saved = viewModel.history.first;
+      expect(saved.isAllPaid, isFalse);
+      expect(saved.unpaidTotal, 60000);
+      expect(saved.paymentInfo.payerName, 'Andi');
+
+      // Tandai Andi (index 0) sudah lunas
+      await viewModel.togglePersonPaidStatus(saved.id, 0);
+      saved = viewModel.history.first;
+      expect(saved.persons[0].isPaid, isTrue);
+      expect(saved.persons[1].isPaid, isFalse);
+      expect(saved.paidTotal, 30000);
+      expect(saved.unpaidTotal, 30000);
+
+      // Pastikan teks pengingat hanya menyebut Budi yang belum bayar + info rekening
+      final reminder = viewModel.buildUnpaidReminderText(saved);
+      expect(reminder, contains('Budi'));
+      expect(reminder, isNot(contains('• *Andi*')));
+      expect(reminder, contains('BCA 1234567890'));
+
+      // Tandai semua lunas
+      await viewModel.markAllPersonsPaid(saved.id, isPaid: true);
+      saved = viewModel.history.first;
+      expect(saved.isAllPaid, isTrue);
+      expect(viewModel.totalUnpaidAllHistory, 0);
     });
   });
 }
