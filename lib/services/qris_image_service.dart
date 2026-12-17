@@ -4,18 +4,27 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'qris_picker_stub.dart'
-    if (dart.library.js_interop) 'qris_picker_web.dart';
+import 'package:image_picker/image_picker.dart';
 
 /// Mengelola konversi gambar QRIS statis menjadi Base64 agar bisa disimpan di Hive.
 class QrisImageService {
   static const int _maxRawBytesBeforeResize = 350 * 1024; // 350 KB
   static const int _targetMaxWidth = 720;
 
-  /// Membuka dialog pilih gambar lalu mengembalikannya sebagai Base64 String.
+  final ImagePicker _picker;
+
+  QrisImageService({ImagePicker? picker}) : _picker = picker ?? ImagePicker();
+
+  /// Membuka galeri gambar lalu mengembalikannya sebagai Base64 String.
   Future<String?> pickQrisAsBase64() async {
-    final rawBytes = await pickImageBytesImpl();
-    if (rawBytes == null || rawBytes.isEmpty) return null;
+    final pickedFile = await _picker.pickImage(
+      source: ImageSource.gallery,
+      maxWidth: _targetMaxWidth.toDouble(),
+    );
+    if (pickedFile == null) return null;
+
+    final rawBytes = await pickedFile.readAsBytes();
+    if (rawBytes.isEmpty) return null;
 
     final optimizedBytes = await _compressIfNeeded(rawBytes);
     return base64Encode(optimizedBytes);
